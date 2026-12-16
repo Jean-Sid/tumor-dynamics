@@ -1,0 +1,84 @@
+// 01_direct.edp -- problème direct 2D, splitting de Lie
+//   (1) réaction : RK4 nodale (3 EDO par noeud)   (2) diffusion : Euler implicite P1
+// Lancer :   FreeFem++ -nw 01_direct.edp            (ou -nx 64 -tau 0.05 -d1 4)
+// Sorties : results/ff_d1_<valeur>_masses.csv et .vtu (ParaView)
+//
+// STATUT : écrit à partir du solveur Python validé (python/tumor.py) ; à
+// exécuter et vérifier sur votre FreeFEM++ (non testé dans l'environnement
+// de rédaction, où FreeFEM n'est pas installable).
+load "iovtk"
+include "getARGV.idp"
+include "common.idp"
+
+int  nx  = getARGV("-nx", 64);
+real tau = getARGV("-tau", 0.05);
+int  saveEvery = getARGV("-save", 20);
+int  N = int(Tfinal/tau + 0.5);
+exec("mkdir -p results");
+
+mesh Th = square(nx, nx);
+fespace Vh(Th, P1);
+Vh u1, u2, u3, w2, w3, v;
+Vh k1a, k1b, k1c, k2a, k2b, k2c, k3a, k3b, k3c, k4a, k4b, k4c, ta, tb, tc;
+
+real d1;   // paramètre courant (global, utilisé par les macros)
+macro F1(a, c) ((a)*(1.-(a)) - d1*(a)*(c)) //
+macro F2(b) (rho2*(b)*(1.-(b))) //
+macro F3(b, c) (delta3*((b)-(c))) //
+
+// --- étape 1 : réaction (RK4 point par point, 2 sous-pas) ---------------
+func real react(real dt)
+{
+    int sub = 2; real h = dt/sub;
+    for (int s = 0; s < sub; s++) {
+        k1a = F1(u1, u3);  k1b = F2(u2);  k1c = F3(u2, u3);
+        ta = u1+0.5*h*k1a; tb = u2+0.5*h*k1b; tc = u3+0.5*h*k1c;
+        k2a = F1(ta, tc);  k2b = F2(tb);  k2c = F3(tb, tc);
+        ta = u1+0.5*h*k2a; tb = u2+0.5*h*k2b; tc = u3+0.5*h*k2c;
+        k3a = F1(ta, tc);  k3b = F2(tb);  k3c = F3(tb, tc);
+        ta = u1+h*k3a;     tb = u2+h*k3b;     tc = u3+h*k3c;
+        k4a = F1(ta, tc);  k4b = F2(tb);  k4c = F3(tb, tc);
+        u1 = u1 + h/6.*(k1a + 2.*k2a + 2.*k3a + k4a);
+        u2 = u2 + h/6.*(k1b + 2.*k2b + 2.*k3b + k4b);
+        u3 = u3 + h/6.*(k1c + 2.*k2c + 2.*k3c + k4c);
+    }
+    return 0.;
+}
+
+// --- étape 2 : diffusion (Euler implicite, coefficient retardé D2(1-u1)) --
+problem diff2(w2, v) = int2d(Th)(w2*v + tau*D2*(1.-u1)*(dx(w2)*dx(v) + dy(w2)*dy(v)))
+                     - int2d(Th)(u2*v);
+problem diff3(w3, v) = int2d(Th)(w3*v + tau*(dx(w3)*dx(v) + dy(w3)*dy(v)))
+                     - int2d(Th)(u3*v);
+
+real[int] dlist = [0.5, 1., 4., 12.5];        // scénarios A, B, C, D
+string[int] names = ["A", "B", "C", "D"];
+
+for (int s = 0; s < dlist.n; s++) {
+    d1 = dlist[s];
+    u1 = 1.;  u2 = tumor0(x, y);  u3 = u2;
+    string tag = "ff_d1_" + d1;
+    ofstream f("results/" + tag + "_masses.csv");
+    f << "t,MT,MS,area_u2_gt_0.5,u1min,u2min,u2max" << endl;
+    for (int n = 0; n <= N; n++) {
+        if (n > 0) {
+            react(tau);
+            u1 = max(0., min(1., u1));            // admissibilité physique
+            diff2; u2 = w2;
+            diff3; u3 = w3;
+            u2 = max(0., u2);
+        }
+        real t = n*tau;
+        f << t << "," << int2d(Th)(u2) << "," << int2d(Th)(u1) << ","
+          << int2d(Th)((u2 > 0.5)) << "," << u1[].min << ","
+          << u2[].min << "," << u2[].max << endl;
+        if (n % saveEvery == 0 || n == N) {
+            savevtk("results/" + tag + "_n" + n + ".vtu", Th, u1, u2, u3,
+                    dataname = "u1 u2 u3");
+            if (!NoGraphicWindow)
+                plot(u2, fill = 1, value = 1, cmm = "u2, delta1=" + d1 + ", t=" + t);
+        }
+    }
+    cout << "scenario " << names[s] << " (delta1=" << d1 << ") : MT(T)="
+         << int2d(Th)(u2) << "  MS(T)=" << int2d(Th)(u1) << endl;
+}

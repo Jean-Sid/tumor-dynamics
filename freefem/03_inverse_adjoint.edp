@@ -1,0 +1,213 @@
+// 03_inverse_adjoint.edp -- identification de delta1 par méthode adjointe
+//
+//   min_{d1 in [0,20]}  J(d1) = 1/2 int_0^T int_Omega (u3 - u3hat)^2 + eps/2 (d1-d1ref)^2
+//   gradient :  J'(d1) = eps (d1-d1ref) + int_0^T int_Omega u1 u3 lambda1
+//   (eq. 8-9 de Quiroga et al., 2015)
+//
+// Données synthétiques : générées avec le VRAI delta1 sur un maillage plus fin
+// (nxf) et un pas de temps plus petit (tau/sub), puis interpolées sur le
+// maillage de calcul -> on évite le "inverse crime".
+//
+// Lancer :  FreeFem++ -nw 03_inverse_adjoint.edp -dtrue 4 -d0 8 -noise 0.02
+// Sorties : results/ff_profile_dtrue_<v>.csv  (J, gradient adjoint, gradient DF)
+//           results/ff_estimate_dtrue_<v>.csv (itérations)
+//
+// STATUT : non exécuté dans l'environnement de rédaction (pas de FreeFEM).
+// Le même algorithme est validé en Python (python/tumor.py : gradient adjoint
+// vs différences finies, erreur relative qui décroît en O(tau)).
+include "getARGV.idp"
+include "common.idp"
+
+real dtrue = getARGV("-dtrue", 4.);
+real d0    = getARGV("-d0", 8.);
+real noise = getARGV("-noise", 0.);        // écart-type relatif au RMS de u3hat
+int  nx    = getARGV("-nx", 32);
+int  nxf   = getARGV("-nxf", 96);
+real tau   = getARGV("-tau", 0.1);
+int  sub   = getARGV("-sub", 4);
+real epsr  = getARGV("-epsr", 1e-5);       // eps = epsr * c0   (comme l'article)
+int  N     = int(Tfinal/tau + 0.5);
+exec("mkdir -p results");
+
+// ------------------------------------------------------------------ maillage de calcul
+mesh Th = square(nx, nx);
+fespace Vh(Th, P1);
+Vh u1, u2, u3, w2, w3, v, g1;
+Vh k1a, k1b, k1c, k2a, k2b, k2c, k3a, k3b, k3c, k4a, k4b, k4c, ta, tb, tc;
+Vh[int] U1(N+1), U2(N+1), U3(N+1), Uh(N+1);   // trajectoire directe et données
+real dg;                                       // delta1 courant
+
+macro F1(a, c) ((a)*(1.-(a)) - dg*(a)*(c)) //
+macro F2(b) (rho2*(b)*(1.-(b))) //
+macro F3(b, c) (delta3*((b)-(c))) //
+
+func real react(real dt)
+{
+    int ss = 2; real h = dt/ss;
+    for (int s = 0; s < ss; s++) {
+        k1a = F1(u1, u3);  k1b = F2(u2);  k1c = F3(u2, u3);
+        ta = u1+0.5*h*k1a; tb = u2+0.5*h*k1b; tc = u3+0.5*h*k1c;
+        k2a = F1(ta, tc);  k2b = F2(tb);  k2c = F3(tb, tc);
+        ta = u1+0.5*h*k2a; tb = u2+0.5*h*k2b; tc = u3+0.5*h*k2c;
+        k3a = F1(ta, tc);  k3b = F2(tb);  k3c = F3(tb, tc);
+        ta = u1+h*k3a;     tb = u2+h*k3b;     tc = u3+h*k3c;
+        k4a = F1(ta, tc);  k4b = F2(tb);  k4c = F3(tb, tc);
+        u1 = u1 + h/6.*(k1a + 2.*k2a + 2.*k3a + k4a);
+        u2 = u2 + h/6.*(k1b + 2.*k2b + 2.*k3b + k4b);
+        u3 = u3 + h/6.*(k1c + 2.*k2c + 2.*k3c + k4c);
+    }
+    return 0.;
+}
+problem diff2(w2, v) = int2d(Th)(w2*v + tau*D2*(1.-u1)*(dx(w2)*dx(v) + dy(w2)*dy(v)))
+                     - int2d(Th)(u2*v);
+problem diff3(w3, v) = int2d(Th)(w3*v + tau*(dx(w3)*dx(v) + dy(w3)*dy(v)))
+                     - int2d(Th)(u3*v);
+
+// Problème direct : remplit U1,U2,U3 (globaux)
+func real forward(real d)
+{
+    dg = d;
+    u1 = 1.;  u2 = tumor0(x, y);  u3 = u2;
+    U1[0] = u1; U2[0] = u2; U3[0] = u3;
+    for (int n = 1; n <= N; n++) {
+        react(tau);
+        u1 = max(0., min(1., u1));
+        diff2; u2 = max(0., w2);
+        diff3; u3 = w3;
+        U1[n] = u1; U2[n] = u2; U3[n] = u3;
+    }
+    return 0.;
+}
+
+// Fonctionnelle (règle des trapèzes en temps)
+func real costJ(real d, real eps, real dref)
+{
+    real s = 0.;
+    for (int n = 0; n <= N; n++) {
+        real wt = (n == 0 || n == N) ? 0.5*tau : tau;
+        s += wt*int2d(Th)((U3[n] - Uh[n])^2);
+    }
+    return 0.5*s + 0.5*eps*(d - dref)^2;
+}
+
+// ------------------------------------------------------------------ problème adjoint
+// mu(s) = lambda(T-s) :
+//   mu1_s = (1-2u1) mu1 - d1 u3 mu1 + D2 grad u2 . grad mu2
+//   mu2_s = rho2 (1-2u2) mu2 + div(D2(1-u1) grad mu2) + delta3 mu3
+//   mu3_s = -delta3 mu3 + Lap mu3 - d1 u1 mu1 - (u3 - u3hat)
+Vh m1, m2, m3, t1, t2, t3, um1, um2, um3, res;
+problem projG(g1, v) = int2d(Th)(g1*v)
+    - int2d(Th)(D2*(dx(um2)*dx(m2) + dy(um2)*dy(m2))*v);
+problem adj2(w2, v) = int2d(Th)(w2*v + tau*D2*(1.-um1)*(dx(w2)*dx(v) + dy(w2)*dy(v)))
+                    - int2d(Th)(t2*v);
+problem adj3(w3, v) = int2d(Th)(w3*v + tau*(dx(w3)*dx(v) + dy(w3)*dy(v)))
+                    - int2d(Th)(t3*v);
+
+// suppose forward(d) déjà appelé avec la même valeur d
+func real adjointGrad(real d, real eps, real dref)
+{
+    m1 = 0.; m2 = 0.; m3 = 0.;
+    real integ = 0., valNext = 0.;
+    for (int n = N-1; n >= 0; n--) {
+        um1 = 0.5*(U1[n] + U1[n+1]);
+        um2 = 0.5*(U2[n] + U2[n+1]);
+        um3 = 0.5*(U3[n] + U3[n+1]);
+        res = 0.5*((U3[n] - Uh[n]) + (U3[n+1] - Uh[n+1]));
+        projG;                                            // g1 = D2 grad u2.grad m2 (projeté P1)
+        t1 = m1 + tau*((1. - 2.*um1 - d*um3)*m1 + g1);
+        t2 = m2 + tau*(rho2*(1. - 2.*um2)*m2 + delta3*m3);
+        t3 = m3 + tau*(-delta3*m3 - d*um1*m1 - res);      // m1 = ancienne valeur
+        m1 = t1;
+        adj2; m2 = w2;
+        adj3; m3 = w3;
+        real val = int2d(Th)(U1[n]*U3[n]*m1);
+        integ += 0.5*tau*(val + valNext);
+        valNext = val;
+    }
+    return eps*(d - dref) + integ;
+}
+
+// ------------------------------------------------------------------ données synthétiques
+{
+    mesh Tf = square(nxf, nxf);
+    fespace Vf(Tf, P1);
+    Vf f1, f2, f3, fw2, fw3, fv;
+    Vf a1, a2, a3, b1, b2, b3, c1, c2, c3, d1k, d2k, d3k, qa, qb, qc;
+    real taf = tau/sub; real dgf = dtrue;
+    problem fd2(fw2, fv) = int2d(Tf)(fw2*fv + taf*D2*(1.-f1)*(dx(fw2)*dx(fv) + dy(fw2)*dy(fv)))
+                         - int2d(Tf)(f2*fv);
+    problem fd3(fw3, fv) = int2d(Tf)(fw3*fv + taf*(dx(fw3)*dx(fv) + dy(fw3)*dy(fv)))
+                         - int2d(Tf)(f3*fv);
+    f1 = 1.;  f2 = tumor0(x, y);  f3 = f2;
+    Uh[0] = f3;
+    for (int n = 1; n <= N*sub; n++) {
+        // réaction RK4 (1 sous-pas suffit : taf est petit)
+        a1 = f1*(1.-f1) - dgf*f1*f3;  a2 = rho2*f2*(1.-f2);  a3 = delta3*(f2-f3);
+        qa = f1+0.5*taf*a1; qb = f2+0.5*taf*a2; qc = f3+0.5*taf*a3;
+        b1 = qa*(1.-qa) - dgf*qa*qc;  b2 = rho2*qb*(1.-qb);  b3 = delta3*(qb-qc);
+        qa = f1+0.5*taf*b1; qb = f2+0.5*taf*b2; qc = f3+0.5*taf*b3;
+        c1 = qa*(1.-qa) - dgf*qa*qc;  c2 = rho2*qb*(1.-qb);  c3 = delta3*(qb-qc);
+        qa = f1+taf*c1; qb = f2+taf*c2; qc = f3+taf*c3;
+        d1k = qa*(1.-qa) - dgf*qa*qc; d2k = rho2*qb*(1.-qb); d3k = delta3*(qb-qc);
+        f1 = f1 + taf/6.*(a1 + 2.*b1 + 2.*c1 + d1k);
+        f2 = f2 + taf/6.*(a2 + 2.*b2 + 2.*c2 + d2k);
+        f3 = f3 + taf/6.*(a3 + 2.*b3 + 2.*c3 + d3k);
+        f1 = max(0., min(1., f1));
+        fd2; f2 = max(0., fw2);
+        fd3; f3 = fw3;
+        if (n % sub == 0) Uh[n/sub] = f3;             // interpolation fin -> grossier
+    }
+}
+// bruit gaussien relatif au RMS des données
+if (noise > 0.) {
+    real sumsq = 0.;
+    for (int n = 0; n <= N; n++) sumsq += int2d(Th)(Uh[n]^2);
+    real rms = sqrt(sumsq/((N+1)*1.));          // |Omega| = 1
+    randinit(2026);
+    for (int n = 0; n <= N; n++) {
+        Vh nz; nz[] = 0.;
+        for (int i = 0; i < nz[].n; i++) nz[][i] = noise*rms*sqrt(-2.*log(randreal3()))*cos(2.*pi*randreal3());  // Box-Muller
+        Uh[n] = Uh[n] + nz;
+    }
+}
+
+// ------------------------------------------------------------------ profil J(d1) + validation
+forward(d0);
+real c0 = costJ(d0, 0., 0.);
+real epsv = epsr*c0;
+{
+    ofstream pf("results/ff_profile_dtrue_" + dtrue + ".csv");
+    pf << "delta1,J_scaled,grad_adjoint_scaled,grad_fd_scaled" << endl;
+    real hfd = 1e-3;
+    for (real d = 0.; d <= 20.001; d += 1.) {
+        forward(d);
+        real J = costJ(d, epsv, 0.);
+        real ga = adjointGrad(d, epsv, 0.);
+        forward(d + hfd); real Jp = costJ(d + hfd, epsv, 0.);
+        forward(d - hfd); real Jm = costJ(d - hfd, epsv, 0.);
+        pf << d << "," << J/c0 << "," << ga/c0 << "," << (Jp - Jm)/(2.*hfd)/c0 << endl;
+    }
+}
+
+// ------------------------------------------------------------------ descente de gradient projetée (Armijo)
+{
+    ofstream ef("results/ff_estimate_dtrue_" + dtrue + ".csv");
+    ef << "iter,delta1,J_scaled,grad_scaled" << endl;
+    real d = d0, step0 = 5.;
+    for (int it = 0; it < 60; it++) {
+        forward(d);
+        real J = costJ(d, epsv, 0.)/c0;
+        real gd = adjointGrad(d, epsv, 0.)/c0;
+        ef << it << "," << d << "," << J << "," << gd << endl;
+        real step = step0, dn = d;
+        for (int ls = 0; ls < 30; ls++) {
+            dn = min(20., max(0., d - step*gd));
+            forward(dn);
+            if (costJ(dn, epsv, 0.)/c0 <= J - 1e-4*gd*(d - dn)) break;
+            step *= 0.5;
+        }
+        if (abs(dn - d) < 1e-5) { d = dn; break; }
+        d = dn;
+    }
+    cout << "delta1 estime = " << d << "   (vrai = " << dtrue << ")" << endl;
+}

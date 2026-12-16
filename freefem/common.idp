@@ -1,0 +1,21 @@
+// common.idp -- paramètres du modèle (Quiroga et al. 2015, section 4)
+//   u1_t = u1(1-u1) - d1 u1 u3
+//   u2_t = rho2 u2(1-u2) + div(D2 (1-u1) grad u2)
+//   u3_t = delta3 (u2-u3) + Lap u3          Neumann homogène sur [0,1]^2
+real rho2   = 1.;
+real D2     = 4e-5;
+real delta3 = 1.;
+real Tfinal = 10.;
+
+// Condition initiale : tumeur compacte (disque lissé) au centre, tissu sain
+// partout, acidité initiale = tumeur.  NB : l'article ne précise pas ses
+// conditions initiales ; ce choix est le nôtre (voir docs/analyse_critique.md).
+real rad0  = 0.12;
+real wid0  = 0.02;
+real amp0  = 0.5;
+func real tumor0(real x, real y)
+{
+    real r = sqrt((x-0.5)^2 + (y-0.5)^2);
+    real v = amp0*0.5*(1. - tanh((r-rad0)/wid0));
+    return (v < 1e-12) ? 0. : v;
+}

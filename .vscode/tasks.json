@@ -1,0 +1,34 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "FreeFEM++ : exécuter le fichier courant",
+      "type": "shell",
+      "command": "FreeFem++ -nw ${file}",
+      "options": { "cwd": "${workspaceFolder}/freefem" },
+      "group": { "kind": "build", "isDefault": true },
+      "problemMatcher": []
+    },
+    {
+      "label": "FreeFEM++ : direct + scénarios A-D",
+      "type": "shell",
+      "command": "FreeFem++ -nw 01_direct.edp",
+      "options": { "cwd": "${workspaceFolder}/freefem" },
+      "problemMatcher": []
+    },
+    {
+      "label": "FreeFEM++ : inverse + adjoint (delta1 vrai = 4)",
+      "type": "shell",
+      "command": "FreeFem++ -nw 03_inverse_adjoint.edp -dtrue 4 -d0 8 -noise 0.02",
+      "options": { "cwd": "${workspaceFolder}/freefem" },
+      "problemMatcher": []
+    },
+    {
+      "label": "Python : régénérer tous les résultats et figures",
+      "type": "shell",
+      "command": "python run_experiments.py",
+      "options": { "cwd": "${workspaceFolder}/python" },
+      "problemMatcher": []
+    }
+  ]
+}
